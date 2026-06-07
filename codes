@@ -1,0 +1,1505 @@
+#!/usr/bin/env python3
+"""
+CDR / IPDR Examination & Analysis Tool
+---------------------------------------
+A comprehensive tool for parsing, analyzing, visualizing, and reporting on
+Call Detail Records (CDR) and Internet Protocol Detail Records (IPDR).
+
+Features:
+  - Auto-detect CDR vs IPDR format from column headers
+  - Parse CSV, JSON, TSV, and XLSX inputs
+  - Statistical analysis (call volumes, durations, top talkers, busy hours)
+  - Pattern analysis (most frequent contacts, daily/weekly patterns)
+  - Anomaly detection (unusual call volume, off-hours activity)
+  - Geo-location mapping (cell tower / IP geolocation)
+  - Graph-based social network analysis (who talks to whom)
+  - IMEI/IMSI change tracking (device swapping detection)
+  - Report generation (HTML, PDF, CSV export)
+  - Web dashboard (Flask) + CLI interface
+
+Author: HackerAI Security Assessment Tool
+License: For authorized security testing only
+"""
+
+import os
+import re
+import sys
+import json
+import csv
+import hashlib
+import argparse
+import logging
+from datetime import datetime, timedelta
+from collections import Counter, defaultdict
+from pathlib import Path
+from io import StringIO
+from typing import Dict, List, Optional, Tuple, Any, Set
+
+# ─── Optional Dependencies ───────────────────────────────────────────────────
+try:
+    import pandas as pd
+    HAS_PANDAS = True
+except ImportError:
+    HAS_PANDAS = False
+
+try:
+    import numpy as np
+    HAS_NUMPY = True
+except ImportError:
+    HAS_NUMPY = False
+
+try:
+    import folium
+    from folium.plugins import HeatMap, MarkerCluster
+    HAS_FOLIUM = True
+except ImportError:
+    HAS_FOLIUM = False
+
+try:
+    import networkx as nx
+    HAS_NETWORKX = True
+except ImportError:
+    HAS_NETWORKX = False
+
+try:
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    import matplotlib.dates as mdates
+    HAS_MATPLOTLIB = True
+except ImportError:
+    HAS_MATPLOTLIB = False
+
+try:
+    import seaborn as sns
+    HAS_SEABORN = True
+except ImportError:
+    HAS_SEABORN = False
+
+try:
+    from flask import Flask, render_template_string, request, jsonify, send_file
+    HAS_FLASK = True
+except ImportError:
+    HAS_FLASK = False
+
+try:
+    import openpyxl
+    HAS_OPENPYXL = True
+except ImportError:
+    HAS_OPENPYXL = False
+
+
+# ─── Logging Setup ────────────────────────────────────────────────────────────
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s [%(levelname)s] %(message)s',
+    datefmt='%Y-%m-%d %H:%M:%S'
+)
+log = logging.getLogger('cdr_ipdr_analyzer')
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# 1. FORMAT DETECTION & FIELD DEFINITIONS
+# ═══════════════════════════════════════════════════════════════════════════════
+
+# ─── CDR Field Signatures (telephone call records) ───────────────────────
+CDR_FIELD_SIGNATURES: Dict[str, List[str]] = {
+    'caller': ['caller', 'a_party', 'calling_number', 'calling_party',
+               'source_number', 'originating', 'cli', 'calling_msisdn',
+               'caller_id', 'calling_phone'],
+    'callee': ['callee', 'b_party', 'called_number', 'called_party',
+               'destination_number', 'terminating', 'called_msisdn',
+               'called_phone', 'dialed_number'],
+    'start_time': ['start_time', 'starttime', 'call_start', 'setup_time',
+                   'call_time', 'init_time', 'timestamp', 'start_date',
+                   'call_date', 'date_start', 'cdr_started_at'],
+    'end_time': ['end_time', 'endtime', 'call_end', 'release_time',
+                 'cdr_ended_at', 'end_date', 'stop_time'],
+    'duration': ['duration', 'call_duration', 'dur', 'billing_duration',
+                 'call_time_ms', 'talk_time', 'bill_sec', 'call_sec'],
+    'call_type': ['call_type', 'calltype', 'type', 'service_type',
+                  'call_category', 'call_class'],
+    'disposition': ['disposition', 'status', 'answer_status', 'call_status',
+                    'result', 'release_cause', 'termination_cause',
+                    'disconnect_reason'],
+    'imei': ['imei', 'imei_sv', 'device_id'],
+    'imsi': ['imsi', 'subscriber_id'],
+    'msisdn': ['msisdn', 'phone_number', 'subscriber'],
+    'cell_id': ['cell_id', 'cellid', 'cgi', 'location_area', 'lac',
+                'tower_id', 'bts_id', 'enodeb_id'],
+    'call_id': ['call_id', 'callid', 'call_uuid', 'unique_id', 'session_id',
+                'connection_id'],
+    'cost': ['cost', 'charge', 'rate', 'price', 'billing_amount', 'debit'],
+}
+
+# ─── IPDR Field Signatures (network session records) ──────────────────────
+IPDR_FIELD_SIGNATURES: Dict[str, List[str]] = {
+    'src_ip': ['src_ip', 'source_ip', 'srcip', 'sip', 'ip_src',
+               'source_address', 'local_ip', 'client_ip'],
+    'dst_ip': ['dst_ip', 'dest_ip', 'destination_ip', 'dstip', 'dip',
+               'ip_dst', 'destination_address', 'remote_ip', 'server_ip'],
+    'src_port': ['src_port', 'source_port', 'srcport', 'sport',
+                 'local_port', 'client_port'],
+    'dst_port': ['dst_port', 'dest_port', 'destination_port', 'dstport',
+                 'dport', 'remote_port', 'server_port'],
+    'protocol': ['protocol', 'proto', 'ip_protocol', 'transport'],
+    'start_time': ['start_time', 'starttime', 'session_start', 'flow_start',
+                   'timestamp', 'first_seen', 'start_date'],
+    'end_time': ['end_time', 'endtime', 'session_end', 'flow_end',
+                 'last_seen', 'end_date'],
+    'duration': ['duration', 'flow_duration', 'session_duration', 'dur'],
+    'bytes_sent': ['bytes_sent', 'bytes_up', 'uplink_bytes', 'tx_bytes',
+                   'upload_bytes', 'octets_sent'],
+    'bytes_recv': ['bytes_recv', 'bytes_down', 'downlink_bytes', 'rx_bytes',
+                   'download_bytes', 'octets_recv'],
+    'total_bytes': ['total_bytes', 'bytes', 'total_octets', 'data_volume',
+                    'volume'],
+    'packets_sent': ['packets_sent', 'pkts_up', 'tx_packets'],
+    'packets_recv': ['packets_recv', 'pkts_down', 'rx_packets'],
+    'total_packets': ['total_packets', 'packets', 'packet_count'],
+    'subscriber_id': ['subscriber_id', 'user_id', 'subscriber', 'username',
+                      'customer_id', 'aaa_username'],
+    'nas_ip': ['nas_ip', 'router_ip', 'gateway_ip', 'cmts_ip', 'olt_ip',
+               'bng_ip', 'aggregator_ip'],
+    'session_id': ['session_id', 'flow_id', 'connection_id', 'call_id',
+                   'tunnel_id'],
+}
+
+# ─── Known port → application mapping ─────────────────────────────────────
+PORT_SERVICES: Dict[int, str] = {
+    20: 'FTP-Data', 21: 'FTP', 22: 'SSH', 23: 'Telnet',
+    25: 'SMTP', 53: 'DNS', 80: 'HTTP', 110: 'POP3',
+    123: 'NTP', 137: 'NetBIOS-NS', 138: 'NetBIOS-DGM',
+    139: 'NetBIOS-SSN', 143: 'IMAP', 161: 'SNMP',
+    389: 'LDAP', 443: 'HTTPS', 445: 'SMB', 465: 'SMTPS',
+    500: 'ISAKMP', 514: 'Syslog', 587: 'SMTP-Submit',
+    636: 'LDAPS', 993: 'IMAPS', 995: 'POP3S',
+    1433: 'MSSQL', 1521: 'Oracle', 2049: 'NFS',
+    3306: 'MySQL', 3389: 'RDP', 5432: 'PostgreSQL',
+    5900: 'VNC', 5985: 'WinRM-HTTP', 5986: 'WinRM-HTTPS',
+    6379: 'Redis', 8080: 'HTTP-Alt', 8443: 'HTTPS-Alt',
+    27017: 'MongoDB', 32400: 'Plex',
+}
+
+
+def detect_record_type(df: pd.DataFrame) -> str:
+    """
+    Auto-detect whether a DataFrame contains CDR (call) or IPDR (network) records
+    by scoring column name matches against known field signatures.
+    Returns 'cdr', 'ipdr', or 'unknown'.
+    """
+    if not HAS_PANDAS:
+        return 'unknown'
+
+    cols_lower = [c.lower().replace(' ', '_').replace('-', '_') for c in df.columns]
+    cdr_score = 0
+    ipdr_score = 0
+
+    # Check CDR signatures
+    for field, aliases in CDR_FIELD_SIGNATURES.items():
+        for col in cols_lower:
+            for alias in aliases:
+                if alias in col:
+                    cdr_score += 1
+                    break
+
+    # Check IPDR signatures
+    for field, aliases in IPDR_FIELD_SIGNATURES.items():
+        for col in cols_lower:
+            for alias in aliases:
+                if alias in col:
+                    ipdr_score += 1
+                    break
+
+    # Bonus: IP address patterns in data
+    if HAS_PANDAS and len(df) > 0:
+        for col in df.columns[:min(10, len(df.columns))]:
+            sample = df[col].dropna().astype(str).head(100)
+            ip_pattern = r'^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$'
+            if sample.str.match(ip_pattern).mean() > 0.3:
+                ipdr_score += 3
+                break
+
+    log.info(f"Detection scores — CDR: {cdr_score}, IPDR: {ipdr_score}")
+
+    if cdr_score > ipdr_score and cdr_score >= 2:
+        return 'cdr'
+    elif ipdr_score >= cdr_score and ipdr_score >= 2:
+        return 'ipdr'
+    return 'unknown'
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# 2. DATA LOADER
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def load_data(filepath: str, encoding: str = 'utf-8', **kwargs) -> pd.DataFrame:
+    """
+    Load data from CSV, JSON, TSV, or XLSX files into a pandas DataFrame.
+    Auto-detects file type from extension.
+    """
+    if not HAS_PANDAS:
+        log.error("pandas is required for data loading. Install with: pip install pandas")
+        sys.exit(1)
+
+    ext = Path(filepath).suffix.lower()
+    log.info(f"Loading data from: {filepath} (detected format: {ext})")
+
+    if ext == '.csv':
+        df = pd.read_csv(filepath, encoding=encoding, low_memory=False, **kwargs)
+    elif ext == '.tsv' or ext == '.txt':
+        df = pd.read_csv(filepath, encoding=encoding, sep='\t',
+                         low_memory=False, **kwargs)
+    elif ext == '.json':
+        df = pd.read_json(filepath, encoding=encoding, **kwargs)
+    elif ext in ('.xlsx', '.xls'):
+        if HAS_OPENPYXL:
+            df = pd.read_excel(filepath, engine='openpyxl', **kwargs)
+        else:
+            log.error("openpyxl required for Excel files. Install with: pip install openpyxl")
+            sys.exit(1)
+    elif ext == '.parquet':
+        df = pd.read_parquet(filepath, **kwargs)
+    else:
+        log.warning(f"Unknown extension {ext}, trying CSV...")
+        df = pd.read_csv(filepath, encoding=encoding, low_memory=False, **kwargs)
+
+    log.info(f"Loaded {len(df):,} records with {len(df.columns)} columns")
+    return df
+
+
+def normalize_timestamps(df: pd.DataFrame, record_type: str = None) -> pd.DataFrame:
+    """
+    Attempt to normalize timestamp columns to pandas datetime objects.
+    Tries common timestamp column names and date formats.
+    """
+    if record_type is None:
+        record_type = detect_record_type(df)
+
+    ts_fields = {
+        'cdr': ['start_time', 'end_time', 'call_start', 'call_end', 'timestamp'],
+        'ipdr': ['start_time', 'end_time', 'session_start', 'session_end',
+                 'first_seen', 'last_seen', 'timestamp'],
+    }.get(record_type, ['start_time', 'end_time', 'timestamp'])
+
+    cols_lower = {c.lower().replace(' ', '_').replace('-', '_'): c for c in df.columns}
+
+    for field in ts_fields:
+        if field in cols_lower:
+            col = cols_lower[field]
+            if df[col].dtype == 'object':
+                try:
+                    df[col] = pd.to_datetime(df[col], errors='coerce', infer_datetime_format=True)
+                    log.info(f"Normalized timestamp column: {col}")
+                except Exception:
+                    pass
+    return df
+
+
+def normalize_numeric(df: pd.DataFrame, record_type: str = None) -> pd.DataFrame:
+    """Convert numeric-like string columns to proper numeric types."""
+    for col in df.columns:
+        if df[col].dtype == 'object':
+            try:
+                numeric_frac = pd.to_numeric(df[col], errors='coerce').notna().mean()
+                if numeric_frac > 0.7:
+                    df[col] = pd.to_numeric(df[col], errors='coerce')
+            except Exception:
+                pass
+    return df
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# 3. STATISTICAL ANALYSIS ENGINE
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class CDRAnalyzer:
+    """
+    Core analysis engine for CDR (phone call) records.
+    Provides statistical summaries, pattern analysis, anomaly detection,
+    network analysis, and geo-location mapping.
+    """
+
+    def __init__(self, df: pd.DataFrame):
+        self.df = df.copy()
+        self.record_type = detect_record_type(df)
+
+        # Normalize data
+        self.df = normalize_timestamps(self.df, self.record_type)
+        self.df = normalize_numeric(self.df, self.record_type)
+
+        # Map column names to canonical fields
+        self.cols = self._map_columns()
+
+        log.info(f"Analyzer initialized. Record type: {self.record_type.upper()}")
+        log.info(f"Mapped {len(self.cols)} canonical fields from {len(df.columns)} columns")
+
+    def _map_columns(self) -> Dict[str, str]:
+        """Map actual column names to canonical field names."""
+        cols_lower = {c.lower().replace(' ', '_').replace('-', '_'): c for c in self.df.columns}
+        mapping = {}
+
+        signatures = CDR_FIELD_SIGNATURES if self.record_type == 'cdr' else IPDR_FIELD_SIGNATURES
+
+        for canonical, aliases in signatures.items():
+            for alias in aliases:
+                if alias in cols_lower:
+                    mapping[canonical] = cols_lower[alias]
+                    break
+
+        return mapping
+
+    # ─── Summary Statistics ─────────────────────────────────────────────────
+
+    def summary(self) -> Dict[str, Any]:
+        """Generate overall summary statistics."""
+        stats = {
+            'record_type': self.record_type.upper(),
+            'total_records': len(self.df),
+            'total_columns': len(self.df.columns),
+            'date_range': {},
+            'null_counts': self.df.isnull().sum().to_dict(),
+        }
+
+        # Duration statistics
+        dur_col = self.cols.get('duration')
+        if dur_col and dur_col in self.df:
+            dur = self.df[dur_col].dropna()
+            if len(dur) > 0:
+                stats['duration'] = {
+                    'min': float(dur.min()),
+                    'max': float(dur.max()),
+                    'mean': float(dur.mean()),
+                    'median': float(dur.median()),
+                    'std': float(dur.std()),
+                    'total': float(dur.sum()),
+                }
+
+        # Time range
+        ts_col = self.cols.get('start_time')
+        if ts_col and ts_col in self.df:
+            ts = self.df[ts_col].dropna()
+            if len(ts) > 0:
+                stats['date_range'] = {
+                    'start': str(ts.min()),
+                    'end': str(ts.max()),
+                    'span_days': (ts.max() - ts.min()).total_seconds() / 86400
+                }
+
+        return stats
+
+    def top_talkers(self, n: int = 20) -> pd.DataFrame:
+        """Identify the top N callers/callees by volume."""
+        results = {}
+
+        for role, field in [('caller', 'caller'), ('callee', 'callee')]:
+            col = self.cols.get(field)
+            if col and col in self.df:
+                counts = self.df[col].dropna().value_counts().head(n)
+                results[role] = pd.DataFrame({
+                    role: counts.index,
+                    'count': counts.values,
+                    'percentage': (counts.values / len(self.df) * 100).round(2)
+                }).reset_index(drop=True)
+
+        return results
+
+    def call_type_distribution(self) -> Dict[str, int]:
+        """Distribution of call types (voice, SMS, data, etc.)."""
+        col = self.cols.get('call_type')
+        if col and col in self.df:
+            return self.df[col].value_counts().to_dict()
+        return {}
+
+    def disposition_analysis(self) -> Dict[str, int]:
+        """Analyze call disposition / status codes."""
+        col = self.cols.get('disposition')
+        if col and col in self.df:
+            return self.df[col].value_counts().to_dict()
+        return {}
+
+    def hourly_activity(self) -> pd.DataFrame:
+        """Aggregate activity by hour of day."""
+        ts_col = self.cols.get('start_time')
+        if not ts_col or ts_col not in self.df:
+            return pd.DataFrame()
+
+        ts = self.df[ts_col].dropna()
+        if not pd.api.types.is_datetime64_any_dtype(ts):
+            return pd.DataFrame()
+
+        hours = ts.dt.hour
+        hourly = hours.value_counts().sort_index()
+        return pd.DataFrame({
+            'hour': hourly.index,
+            'count': hourly.values
+        }).reset_index(drop=True)
+
+    def daily_activity(self) -> pd.DataFrame:
+        """Aggregate activity by day."""
+        ts_col = self.cols.get('start_time')
+        if not ts_col or ts_col not in self.df:
+            return pd.DataFrame()
+
+        ts = self.df[ts_col].dropna()
+        if not pd.api.types.is_datetime64_any_dtype(ts):
+            return pd.DataFrame()
+
+        daily = ts.dt.date.value_counts().sort_index()
+        return pd.DataFrame({
+            'date': [str(d) for d in daily.index],
+            'count': daily.values
+        }).reset_index(drop=True)
+
+    def weekday_activity(self) -> pd.DataFrame:
+        """Aggregate activity by day of week."""
+        ts_col = self.cols.get('start_time')
+        if not ts_col or ts_col not in self.df:
+            return pd.DataFrame()
+
+        ts = self.df[ts_col].dropna()
+        if not pd.api.types.is_datetime64_any_dtype(ts):
+            return pd.DataFrame()
+
+        weekdays = ts.dt.dayofweek
+        wd_counts = weekdays.value_counts().sort_index()
+        day_names = ['Monday', 'Tuesday', 'Wednesday', 'Thursday',
+                     'Friday', 'Saturday', 'Sunday']
+
+        return pd.DataFrame({
+            'weekday': [day_names[i] for i in wd_counts.index],
+            'code': wd_counts.index,
+            'count': wd_counts.values
+        }).reset_index(drop=True)
+
+    # ─── Pattern Detection ─────────────────────────────────────────────────
+
+    def most_frequent_contacts(self, number: str, n: int = 20) -> pd.DataFrame:
+        """For a given caller, find the most frequently called numbers."""
+        caller_col = self.cols.get('caller')
+        callee_col = self.cols.get('callee')
+
+        if not caller_col or not callee_col:
+            return pd.DataFrame()
+
+        mask = self.df[caller_col].astype(str).str.contains(
+            re.escape(str(number)), case=False, na=False
+        )
+        if mask.sum() == 0:
+            return pd.DataFrame()
+
+        contacts = self.df.loc[mask, callee_col].value_counts().head(n)
+        return pd.DataFrame({
+            'contact': contacts.index,
+            'count': contacts.values
+        }).reset_index(drop=True)
+
+    def calling_hours_pattern(self, number: str) -> pd.DataFrame:
+        """Show activity pattern by hour for a specific number."""
+        caller_col = self.cols.get('caller')
+        callee_col = self.cols.get('callee')
+        ts_col = self.cols.get('start_time')
+
+        if not ts_col or ts_col not in self.df:
+            return pd.DataFrame()
+
+        mask = (
+            self.df[caller_col].astype(str).str.contains(re.escape(str(number)), case=False, na=False)
+            | self.df[callee_col].astype(str).str.contains(re.escape(str(number)), case=False, na=False)
+        ) if caller_col and callee_col else pd.Series(False, index=self.df.index)
+
+        if mask.sum() == 0:
+            return pd.DataFrame()
+
+        ts = self.df.loc[mask, ts_col].dropna()
+        if not pd.api.types.is_datetime64_any_dtype(ts):
+            return pd.DataFrame()
+
+        hourly = ts.dt.hour.value_counts().sort_index()
+        return pd.DataFrame({
+            'hour': hourly.index,
+            'count': hourly.values
+        })
+
+    # ─── Anomaly Detection ─────────────────────────────────────────────────
+
+    def detect_anomalies(self, z_threshold: float = 2.5) -> pd.DataFrame:
+        """
+        Detect anomalous records using z-score on duration.
+        Flags unusually short or long calls/sessions.
+        """
+        dur_col = self.cols.get('duration')
+        if not dur_col or dur_col not in self.df:
+            return pd.DataFrame()
+
+        dur = self.df[dur_col].dropna()
+        if len(dur) < 10:
+            return pd.DataFrame()
+
+        mean, std = dur.mean(), dur.std()
+        if std == 0:
+            return pd.DataFrame()
+
+        z_scores = ((self.df[dur_col] - mean) / std).abs()
+        anomalies = self.df[z_scores > z_threshold].copy()
+        anomalies['z_score'] = z_scores[z_scores > z_threshold]
+        anomalies['anomaly_reason'] = anomalies[self.df.columns[0]]
+
+        # Add reason labels
+        def label_anomaly(row):
+            if pd.isna(row.get(dur_col)):
+                return 'missing_duration'
+            d = row[dur_col]
+            if d > mean + z_threshold * std:
+                return f'unusually_long (z={row["z_score"]:.1f})'
+            elif d < mean - z_threshold * std:
+                return f'unusually_short (z={row["z_score"]:.1f})'
+            return 'other'
+
+        anomalies['anomaly_reason'] = anomalies.apply(label_anomaly, axis=1)
+
+        return anomalies.sort_values('z_score', ascending=False)
+
+    def detect_off_hours_activity(self,
+                                  quiet_start: int = 23,
+                                  quiet_end: int = 6) -> pd.DataFrame:
+        """Find records that occur during defined off-hours."""
+        ts_col = self.cols.get('start_time')
+        if not ts_col or ts_col not in self.df:
+            return pd.DataFrame()
+
+        ts = self.df[ts_col]
+        if not pd.api.types.is_datetime64_any_dtype(ts):
+            return pd.DataFrame()
+
+        hour = ts.dt.hour
+        if quiet_end > quiet_start:
+            off_hours = (hour >= quiet_start) | (hour < quiet_end)
+        else:
+            off_hours = (hour >= quiet_start) | (hour < quiet_end)
+
+        return self.df[off_hours].copy()
+
+    def detect_burst_activity(self, window_minutes: int = 5,
+                              threshold_multiplier: float = 3.0) -> pd.DataFrame:
+        """Detect time windows with abnormally high activity (bursts)."""
+        ts_col = self.cols.get('start_time')
+        if not ts_col or ts_col not in self.df:
+            return pd.DataFrame()
+
+        ts = self.df[ts_col].dropna()
+        if len(ts) < 50 or not pd.api.types.is_datetime64_any_dtype(ts):
+            return pd.DataFrame()
+
+        # Count events per time window
+        counts = ts.dt.floor(f'{window_minutes}min').value_counts().sort_index()
+        mean_count = counts.mean()
+        std_count = counts.std()
+
+        if std_count == 0:
+            return pd.DataFrame()
+
+        bursts = counts[counts > mean_count + threshold_multiplier * std_count]
+
+        if len(bursts) == 0:
+            return pd.DataFrame()
+
+        # Get the actual records falling in burst windows
+        burst_times = set(bursts.index)
+        mask = ts.dt.floor(f'{window_minutes}min').isin(burst_times)
+        return self.df[mask].copy()
+
+    # ─── IMEI / IMSI Change Detection ──────────────────────────────────────
+
+    def detect_imei_changes(self) -> pd.DataFrame:
+        """Detect IMEI changes for the same phone number (device swapping)."""
+        imei_col = self.cols.get('imei')
+        msisdn_col = self.cols.get('msisdn')
+        ts_col = self.cols.get('start_time')
+
+        if not all([imei_col, msisdn_col, ts_col]) or \
+           any(c not in self.df for c in [imei_col, msisdn_col, ts_col]):
+            return pd.DataFrame()
+
+        df = self.df[[msisdn_col, imei_col, ts_col]].dropna().copy()
+        if len(df) < 2:
+            return pd.DataFrame()
+
+        df = df.sort_values(ts_col)
+        changes = []
+
+        for number, group in df.groupby(msisdn_col):
+            imeis = group[imei_col].unique()
+            if len(imeis) > 1:
+                for i in range(len(imeis) - 1):
+                    old_imei = imeis[i]
+                    new_imei = imeis[i + 1]
+                    change_time = group.loc[
+                        group[imei_col] == new_imei, ts_col
+                    ].min()
+                    changes.append({
+                        'msisdn': number,
+                        'old_imei': old_imei,
+                        'new_imei': new_imei,
+                        'change_time': change_time,
+                    })
+
+        if changes:
+            return pd.DataFrame(changes).sort_values('change_time')
+        return pd.DataFrame()
+
+    def detect_imsi_changes(self) -> pd.DataFrame:
+        """Detect IMSI changes (SIM swap detection)."""
+        imsi_col = self.cols.get('imsi')
+        msisdn_col = self.cols.get('msisdn')
+        ts_col = self.cols.get('start_time')
+
+        if not all([imsi_col, msisdn_col, ts_col]) or \
+           any(c not in self.df for c in [imsi_col, msisdn_col, ts_col]):
+            return pd.DataFrame()
+
+        df = self.df[[msisdn_col, imsi_col, ts_col]].dropna().copy()
+        if len(df) < 2:
+            return pd.DataFrame()
+
+        df = df.sort_values(ts_col)
+        changes = []
+
+        for number, group in df.groupby(msisdn_col):
+            imsis = group[imsi_col].unique()
+            if len(imsis) > 1:
+                for i in range(len(imsis) - 1):
+                    old_imsi = imsis[i]
+                    new_imsi = imsis[i + 1]
+                    change_time = group.loc[
+                        group[imsi_col] == new_imsi, ts_col
+                    ].min()
+                    changes.append({
+                        'msisdn': number,
+                        'old_imsi': old_imsi,
+                        'new_imsi': new_imsi,
+                        'change_time': change_time,
+                    })
+
+        if changes:
+            return pd.DataFrame(changes).sort_values('change_time')
+        return pd.DataFrame()
+
+    # ─── Cell Tower / Geo Analysis ─────────────────────────────────────────
+
+    def tower_analysis(self) -> pd.DataFrame:
+        """Analyze cell tower usage frequency."""
+        cell_col = self.cols.get('cell_id')
+        if not cell_col or cell_col not in self.df:
+            return pd.DataFrame()
+
+        towers = self.df[cell_col].value_counts()
+        return pd.DataFrame({
+            'cell_id': towers.index,
+            'call_count': towers.values,
+            'percentage': (towers.values / len(self.df) * 100).round(2)
+        }).reset_index(drop=True)
+
+    def location_history(self, number: str) -> pd.DataFrame:
+        """Get location history for a specific number based on cell tower changes."""
+        cell_col = self.cols.get('cell_id')
+        ts_col = self.cols.get('start_time')
+        caller_col = self.cols.get('caller')
+        callee_col = self.cols.get('callee')
+
+        if not all([cell_col, ts_col]) or \
+           any(c not in self.df for c in [cell_col, ts_col]):
+            return pd.DataFrame()
+
+        mask = pd.Series(False, index=self.df.index)
+        if caller_col and caller_col in self.df:
+            mask |= self.df[caller_col].astype(str).str.contains(
+                re.escape(str(number)), case=False, na=False
+            )
+        if callee_col and callee_col in self.df:
+            mask |= self.df[callee_col].astype(str).str.contains(
+                re.escape(str(number)), case=False, na=False
+            )
+
+        if mask.sum() == 0:
+            return pd.DataFrame()
+
+        df = self.df.loc[mask, [ts_col, cell_col]].dropna().sort_values(ts_col)
+        # Only keep when tower changes
+        df['tower_changed'] = df[cell_col] != df[cell_col].shift(1)
+        changes = df[df['tower_changed']].copy()
+
+        return changes[[ts_col, cell_col]].reset_index(drop=True)
+
+    # ─── Social Network Graph ──────────────────────────────────────────────
+
+    def build_connection_graph(self, min_calls: int = 1) -> Dict:
+        """Build a social network graph of caller→callee connections."""
+        caller_col = self.cols.get('caller')
+        callee_col = self.cols.get('callee')
+
+        if not caller_col or not callee_col:
+            return {'nodes': [], 'edges': []}
+
+        pairs = self.df.groupby([caller_col, callee_col]).size().reset_index(name='weight')
+        pairs = pairs[pairs['weight'] >= min_calls]
+
+        nodes = set()
+        nodes.update(pairs[caller_col].unique())
+        nodes.update(pairs[callee_col].unique())
+
+        return {
+            'nodes': [{'id': str(n), 'label': str(n)} for n in nodes],
+            'edges': [
+                {
+                    'source': str(row[caller_col]),
+                    'target': str(row[callee_col]),
+                    'weight': int(row['weight'])
+                }
+                for _, row in pairs.iterrows()
+            ]
+        }
+
+
+class IPDRAnalyzer(CDRAnalyzer):
+    """
+    Extended analyzer for IPDR (network session) records.
+    Adds IP-specific analysis: top destinations, protocol distribution,
+    port/service analysis, bandwidth estimation, and geo-IP mapping.
+    """
+
+    def __init__(self, df: pd.DataFrame):
+        super().__init__(df)
+        self.record_type = 'ipdr'
+        # Remap using IPDR signatures
+        self.cols = self._map_columns_ipdr()
+
+    def _map_columns_ipdr(self) -> Dict[str, str]:
+        cols_lower = {c.lower().replace(' ', '_').replace('-', '_'): c
+                      for c in self.df.columns}
+        mapping = {}
+        for canonical, aliases in IPDR_FIELD_SIGNATURES.items():
+            for alias in aliases:
+                if alias in cols_lower:
+                    mapping[canonical] = cols_lower[alias]
+                    break
+        return mapping
+
+    # ─── IPDR-Specific Analysis ────────────────────────────────────────────
+
+    def protocol_distribution(self) -> Dict[str, int]:
+        """Distribution across protocols (TCP, UDP, ICMP, etc.)."""
+        col = self.cols.get('protocol')
+        if col and col in self.df:
+            counts = self.df[col].value_counts().head(20)
+            return {str(k): int(v) for k, v in counts.items()}
+        return {}
+
+    def top_destinations(self, n: int = 20) -> pd.DataFrame:
+        """Top destination IPs by connection count and data volume."""
+        dst_col = self.cols.get('dst_ip')
+        if not dst_col or dst_col not in self.df:
+            return pd.DataFrame()
+
+        counts = self.df[dst_col].value_counts().head(n)
+        result = pd.DataFrame({
+            'destination_ip': counts.index,
+            'connection_count': counts.values,
+            'percentage': (counts.values / len(self.df) * 100).round(2)
+        }).reset_index(drop=True)
+
+        # Add total bytes if available
+        bytes_col = self.cols.get('total_bytes') or self.cols.get('bytes_sent')
+        if bytes_col and bytes_col in self.df:
+            bytes_per_dst = self.df.groupby(dst_col)[bytes_col].sum()
+            result['total_bytes'] = result['destination_ip'].map(
+                lambda ip: int(bytes_per_dst.get(ip, 0))
+            )
+            result['total_bytes_human'] = result['total_bytes'].apply(
+                lambda b: _human_bytes(b)
+            )
+
+        return result
+
+    def port_analysis(self) -> Dict:
+        """Analyze most common ports and their associated services."""
+        src_port_col = self.cols.get('src_port')
+        dst_port_col = self.cols.get('dst_port')
+
+        ports = []
+        if dst_port_col and dst_port_col in self.df:
+            dst_ports = self.df[dst_port_col].dropna().value_counts().head(30)
+            ports.extend([
+                {'port': int(p), 'role': 'destination', 'count': int(c),
+                 'service': PORT_SERVICES.get(int(p), 'Unknown')}
+                for p, c in dst_ports.items()
+            ])
+
+        if src_port_col and src_port_col in self.df:
+            src_ports = self.df[src_port_col].dropna().value_counts().head(15)
+            ports.extend([
+                {'port': int(p), 'role': 'source', 'count': int(c),
+                 'service': PORT_SERVICES.get(int(p), 'Unknown')}
+                for p, c in src_ports.items()
+            ])
+
+        return {'top_ports': ports}
+
+    def bandwidth_analysis(self) -> Dict:
+        """Estimate bandwidth usage and top consumers."""
+        bytes_col = (self.cols.get('total_bytes') or
+                     self.cols.get('bytes_sent') or
+                     self.cols.get('bytes_recv'))
+        dur_col = self.cols.get('duration')
+
+        if not bytes_col or bytes_col not in self.df:
+            return {}
+
+        total_bytes = self.df[bytes_col].sum()
+
+        result = {
+            'total_bytes': int(total_bytes),
+            'total_bytes_human': _human_bytes(total_bytes),
+            'record_count': len(self.df),
+        }
+
+        # Bandwidth estimation (if duration available)
+        if dur_col and dur_col in self.df:
+            total_duration = self.df[dur_col].sum()
+            if total_duration > 0:
+                avg_bps = total_bytes / total_duration
+                result['avg_bandwidth_bps'] = avg_bps
+                result['avg_bandwidth_human'] = _human_bits_per_sec(avg_bps * 8)
+
+        # Top consumers
+        src_col = self.cols.get('src_ip') or self.cols.get('subscriber_id')
+        if src_col and src_col in self.df:
+            top = self.df.groupby(src_col)[bytes_col].sum().sort_values(ascending=False).head(20)
+            result['top_consumers'] = [
+                {'subscriber': str(k), 'bytes': int(v),
+                 'bytes_human': _human_bytes(v)}
+                for k, v in top.items()
+            ]
+
+        return result
+
+    def ip_pair_analysis(self, n: int = 20) -> pd.DataFrame:
+        """Analyze most common source→destination IP pairs."""
+        src_col = self.cols.get('src_ip')
+        dst_col = self.cols.get('dst_ip')
+
+        if not src_col or not dst_col:
+            return pd.DataFrame()
+
+        pairs = self.df.groupby([src_col, dst_col]).size().reset_index(name='count')
+        pairs = pairs.sort_values('count', ascending=False).head(n)
+
+        bytes_col = self.cols.get('total_bytes') or self.cols.get('bytes_sent')
+        if bytes_col and bytes_col in self.df:
+            bytes_per_pair = self.df.groupby([src_col, dst_col])[bytes_col].sum()
+            pairs['total_bytes'] = pairs.apply(
+                lambda r: int(bytes_per_pair.get((r[src_col], r[dst_col]), 0)),
+                axis=1
+            )
+            pairs['bytes_human'] = pairs['total_bytes'].apply(_human_bytes)
+
+        return pairs.reset_index(drop=True)
+
+
+# ─── Helpers ────────────────────────────────────────────────────────────────
+
+def _human_bytes(b: float) -> str:
+    """Convert bytes to human-readable format."""
+    for unit in ['B', 'KB', 'MB', 'GB', 'TB']:
+        if b < 1024:
+            return f"{b:.2f} {unit}"
+        b /= 1024
+    return f"{b:.2f} PB"
+
+
+def _human_bits_per_sec(bps: float) -> str:
+    """Convert bits per second to human-readable format."""
+    for unit in ['bps', 'Kbps', 'Mbps', 'Gbps']:
+        if bps < 1000:
+            return f"{bps:.2f} {unit}"
+        bps /= 1000
+    return f"{bps:.2f} Tbps"
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# 4. VISUALIZATION ENGINE
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class Visualizer:
+    """Generate visualizations (plots, maps, graphs) from analysis results."""
+
+    def __init__(self, analyzer: CDRAnalyzer, output_dir: str = './output'):
+        self.analyzer = analyzer
+        self.output_dir = Path(output_dir)
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        self.generated_files = []
+
+    def plot_hourly_activity(self) -> Optional[str]:
+        """Generate hourly activity bar chart."""
+        if not HAS_MATPLOTLIB:
+            return None
+
+        hourly = self.analyzer.hourly_activity()
+        if hourly.empty:
+            return None
+
+        plt.figure(figsize=(12, 5))
+        bars = plt.bar(hourly['hour'], hourly['count'],
+                       color='#2196F3', edgecolor='white', alpha=0.85)
+
+        # Highlight peak hour
+        peak_idx = hourly['count'].idxmax()
+        bars[peak_idx].set_color('#F44336')
+
+        plt.xlabel('Hour of Day', fontsize=12)
+        plt.ylabel('Number of Records', fontsize=12)
+        plt.title('Activity by Hour of Day (24h)', fontsize=14, fontweight='bold')
+        plt.xticks(range(0, 24))
+        plt.grid(axis='y', alpha=0.3)
+        plt.tight_layout()
+
+        path = self.output_dir / 'hourly_activity.png'
+        plt.savefig(path, dpi=150)
+        plt.close()
+        self.generated_files.append(str(path))
+        return str(path)
+
+    def plot_weekday_activity(self) -> Optional[str]:
+        """Generate weekday activity bar chart."""
+        if not HAS_MATPLOTLIB:
+            return None
+
+        weekday = self.analyzer.weekday_activity()
+        if weekday.empty:
+            return None
+
+        plt.figure(figsize=(10, 5))
+        colors = ['#4CAF50' if i < 5 else '#FF9800' for i in weekday['code']]
+        bars = plt.bar(weekday['weekday'], weekday['count'],
+                       color=colors, edgecolor='white', alpha=0.85)
+
+        plt.xlabel('Day of Week', fontsize=12)
+        plt.ylabel('Number of Records', fontsize=12)
+        plt.title('Activity by Day of Week', fontsize=14, fontweight='bold')
+        plt.grid(axis='y', alpha=0.3)
+        plt.tight_layout()
+
+        path = self.output_dir / 'weekday_activity.png'
+        plt.savefig(path, dpi=150)
+        plt.close()
+        self.generated_files.append(str(path))
+        return str(path)
+
+    def plot_top_talkers(self, role: str = 'caller', n: int = 15) -> Optional[str]:
+        """Generate horizontal bar chart of top talkers/traffic sources."""
+        if not HAS_MATPLOTLIB:
+            return None
+
+        top = self.analyzer.top_talkers(n)
+        if not top or role not in top:
+            return None
+
+        df = top[role]
+        if df.empty:
+            return None
+
+        plt.figure(figsize=(10, max(5, n * 0.35)))
+
+        labels = [str(x)[-20:] for x in df[role].head(n)]
+        values = df['count'].head(n)
+
+        bars = plt.barh(range(len(labels)), values[::-1],
+                        color='#2196F3', edgecolor='white', alpha=0.85)
+
+        plt.yticks(range(len(labels)), labels[::-1], fontsize=9)
+        plt.xlabel('Record Count', fontsize=12)
+        plt.title(f'Top {n} {"Callers" if role == "caller" else "Destinations"}',
+                  fontsize=14, fontweight='bold')
+        plt.grid(axis='x', alpha=0.3)
+        plt.tight_layout()
+
+        path = self.output_dir / f'top_{role}s.png'
+        plt.savefig(path, dpi=150, bbox_inches='tight')
+        plt.close()
+        self.generated_files.append(str(path))
+        return str(path)
+
+    def plot_duration_distribution(self) -> Optional[str]:
+        """Generate duration distribution histogram."""
+        if not HAS_MATPLOTLIB:
+            return None
+
+        dur_col = self.analyzer.cols.get('duration')
+        if not dur_col or dur_col not in self.analyzer.df:
+            return None
+
+        dur = self.analyzer.df[dur_col].dropna()
+        if len(dur) == 0:
+            return None
+
+        # Clip extreme outliers for better visualization
+        clipped = dur.clip(upper=dur.quantile(0.98))
+
+        plt.figure(figsize=(10, 5))
+        plt.hist(clipped, bins=50, color='#2196F3', alpha=0.7, edgecolor='white')
+
+        plt.axvline(dur.median(), color='#F44336', linestyle='--',
+                    linewidth=2, label=f'Median: {dur.median():.1f}')
+        plt.axvline(dur.mean(), color='#FF9800', linestyle='--',
+                    linewidth=2, label=f'Mean: {dur.mean():.1f}')
+
+        plt.xlabel('Duration (seconds)', fontsize=12)
+        plt.ylabel('Frequency', fontsize=12)
+        plt.title('Duration Distribution', fontsize=14, fontweight='bold')
+        plt.legend(fontsize=10)
+        plt.grid(axis='y', alpha=0.3)
+        plt.tight_layout()
+
+        path = self.output_dir / 'duration_distribution.png'
+        plt.savefig(path, dpi=150)
+        plt.close()
+        self.generated_files.append(str(path))
+        return str(path)
+
+    def plot_protocol_distribution(self) -> Optional[str]:
+        """Generate protocol distribution pie chart (IPDR only)."""
+        if not HAS_MATPLOTLIB or not isinstance(self.analyzer, IPDRAnalyzer):
+            return None
+
+        proto = self.analyzer.protocol_distribution()
+        if not proto:
+            return None
+
+        labels = list(proto.keys())
+        values = list(proto.values())
+
+        # Group small slices into "Other"
+        total = sum(values)
+        threshold = total * 0.03
+        main_labels, main_values, other = [], [], 0
+        for l, v in zip(labels, values):
+            if v >= threshold:
+                main_labels.append(l)
+                main_values.append(v)
+            else:
+                other += v
+        if other > 0:
+            main_labels.append('Other')
+            main_values.append(other)
+
+        plt.figure(figsize=(8, 8))
+        colors = plt.cm.Set3(range(len(main_labels)))
+        wedges, texts, autotexts = plt.pie(
+            main_values, labels=main_labels, autopct='%1.1f%%',
+            colors=colors, startangle=90, shadow=False
+        )
+        for t in autotexts:
+            t.set_fontsize(9)
+
+        plt.title('Protocol Distribution', fontsize=14, fontweight='bold')
+        plt.tight_layout()
+
+        path = self.output_dir / 'protocol_distribution.png'
+        plt.savefig(path, dpi=150)
+        plt.close()
+        self.generated_files.append(str(path))
+        return str(path)
+
+    def plot_timeline(self) -> Optional[str]:
+        """Generate activity timeline (records over time)."""
+        if not HAS_MATPLOTLIB:
+            return None
+
+        daily = self.analyzer.daily_activity()
+        if daily.empty:
+            return None
+
+        dates = pd.to_datetime(daily['date'])
+        counts = daily['count']
+
+        plt.figure(figsize=(14, 5))
+        plt.plot(dates, counts, color='#2196F3', linewidth=1.5, marker='o', markersize=3)
+        plt.fill_between(dates, counts, alpha=0.1, color='#2196F3')
+
+        plt.xlabel('Date', fontsize=12)
+        plt.ylabel('Record Count', fontsize=12)
+        plt.title('Activity Timeline', fontsize=14, fontweight='bold')
+        plt.gca().xaxis.set_major_formatter(mdates.DateFormatter('%Y-%m-%d'))
+        plt.gcf().autofmt_xdate()
+        plt.grid(alpha=0.3)
+        plt.tight_layout()
+
+        path = self.output_dir / 'activity_timeline.png'
+        plt.savefig(path, dpi=150)
+        plt.close()
+        self.generated_files.append(str(path))
+        return str(path)
+
+    def generate_map(self, tower_data: pd.DataFrame = None) -> Optional[str]:
+        """
+        Generate an interactive Folium map with activity markers.
+        If tower_data with lat/lon is provided, plot them.
+        Otherwise, place markers based on cell IDs or IP subnets.
+        """
+        if not HAS_FOLIUM:
+            return None
+
+        m = folium.Map(location=[20, 0], zoom_start=2,
+                       tiles='OpenStreetMap')
+
+        # Try to use tower data if available
+        cell_col = self.analyzer.cols.get('cell_id')
+        if tower_data is not None and not tower_data.empty:
+            marker_cluster = MarkerCluster().add_to(m)
+            for _, row in tower_data.iterrows():
+                lat, lon = row.get('lat'), row.get('lon')
+                if pd.notna(lat) and pd.notna(lon):
+                    folium.Marker(
+                        [lat, lon],
+                        popup=f"Cell: {row.get(cell_col, 'N/A')}<br>"
+                              f"Records: {row.get('call_count', row.get('count', 'N/A'))}",
+                        icon=folium.Icon(color='blue', icon='signal', prefix='fa')
+                    ).add_to(marker_cluster)
+
+        # Add heatmap if we have enough data points with coordinates
+        if tower_data is not None and len(tower_data) >= 5:
+            heat_data = []
+            for _, row in tower_data.iterrows():
+                lat, lon = row.get('lat'), row.get('lon')
+                if pd.notna(lat) and pd.notna(lon):
+                    weight = row.get('call_count', row.get('count', 1))
+                    heat_data.append([float(lat), float(lon), float(weight)])
+
+            if heat_data:
+                HeatMap(heat_data, radius=15, blur=10,
+                        max_zoom=1).add_to(m)
+
+        path = self.output_dir / 'activity_map.html'
+        m.save(str(path))
+        self.generated_files.append(str(path))
+        return str(path)
+
+    def generate_network_graph(self, graph_data: Dict) -> Optional[str]:
+        """Generate interactive network graph HTML using NetworkX + PyVis or static."""
+        if not HAS_NETWORKX or not graph_data.get('nodes'):
+            return None
+
+        G = nx.Graph()
+        for node in graph_data['nodes']:
+            G.add_node(node['id'], label=node['label'])
+
+        for edge in graph_data['edges']:
+            G.add_edge(edge['source'], edge['target'], weight=edge.get('weight', 1))
+
+        if HAS_MATPLOTLIB:
+            plt.figure(figsize=(14, 10))
+            pos = nx.spring_layout(G, k=0.3, iterations=50, seed=42)
+
+            degrees = dict(G.degree())
+            node_sizes = [200 + degrees[n] * 20 for n in G.nodes()]
+            node_colors = ['#2196F3' if degrees[n] > 1 else '#B0BEC5' for n in G.nodes()]
+
+            nx.draw_networkx_nodes(G, pos, node_size=node_sizes,
+                                   node_color=node_colors, alpha=0.8)
+            nx.draw_networkx_edges(G, pos, alpha=0.2,
+                                   width=[G[u][v].get('weight', 1) * 0.5
+                                          for u, v in G.edges()])
+            nx.draw_networkx_labels(G, pos, font_size=7, alpha=0.9)
+
+            plt.title('Social Network Graph (Caller ↔ Callee Connections)',
+                      fontsize=14, fontweight='bold')
+            plt.axis('off')
+            plt.tight_layout()
+
+            path = self.output_dir / 'network_graph.png'
+            plt.savefig(path, dpi=150, bbox_inches='tight')
+            plt.close()
+            self.generated_files.append(str(path))
+            return str(path)
+
+        return None
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# 5. REPORT GENERATOR
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class ReportGenerator:
+    """Generate HTML and text reports from analysis results."""
+
+    def __init__(self, analyzer: CDRAnalyzer, output_dir: str = './output'):
+        self.analyzer = analyzer
+        self.output_dir = Path(output_dir)
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+
+    def _render_table(self, data: List[Dict], headers: List[str] = None) -> str:
+        """Render a list of dicts as an HTML table."""
+        if not data:
+            return '<p class="text-muted">No data available.</p>'
+
+        if headers is None:
+            headers = list(data[0].keys())
+
+        rows = []
+        for row in data:
+            cells = ''.join(f'<td>{row.get(h, "")}</td>' for h in headers)
+            rows.append(f'<tr>{cells}</tr>')
+
+        header_row = ''.join(f'<th>{h}</th>' for h in headers)
+        return f'''
+        <div class="table-responsive">
+            <table class="table table-striped table-hover table-sm">
+                <thead class="table-dark"><tr>{header_row}</tr></thead>
+                <tbody>{''.join(rows)}</tbody>
+            </table>
+        </div>'''
+
+    def generate_html_report(self, viz_files: List[str] = None) -> str:
+        """Generate a comprehensive HTML report."""
+        stats = self.analyzer.summary()
+        hourly = self.analyzer.hourly_activity()
+        weekday = self.analyzer.weekday_activity()
+        top = self.analyzer.top_talkers(20)
+
+        # Build HTML
+        duration_html = ''
+        if 'duration' in stats:
+            d = stats['duration']
+            duration_html = f'''
+            <div class="row">
+                <div class="col-md-3 col-6 mb-3">
+                    <div class="card stat-card"><div class="card-body text-center">
+                        <h5>Min</h5><h3>{d["min"]:.1f}s</h3></div></div></div>
+                <div class="col-md-3 col-6 mb-3">
+                    <div class="card stat-card"><div class="card-body text-center">
+                        <h5>Max</h5><h3>{d["max"]:.1f}s</h3></div></div></div>
+                <div class="col-md-3 col-6 mb-3">
+                    <div class="card stat-card"><div class="card-body text-center">
+                        <h5>Mean</h5><h3>{d["mean"]:.1f}s</h3></div></div></div>
+                <div class="col-md-3 col-6 mb-3">
+                    <div class="card stat-card"><div class="card-body text-center">
+                        <h5>Total</h5><h3>{d["total"]:.0f}s</h3></div></div></div>
+            </div>'''
+
+        # Hourly table
+        hourly_html = ''
+        if not hourly.empty:
+            peak_hour = hourly.loc[hourly['count'].idxmax()]
+            hourly_html = f'''
+            <h4>Hourly Activity</h4>
+            <p>Peak hour: <strong>{int(peak_hour["hour"])}:00</strong> 
+            ({int(peak_hour["count"])} records)</p>
+            {self._render_table(hourly.to_dict('records'), ['hour', 'count'])}'''
+
+        # Weekday table
+        weekday_html = ''
+        if not weekday.empty:
+            peak_day = weekday.loc[weekday['count'].idxmax()]
+            weekday_html = f'''
+            <h4>Weekly Activity</h4>
+            <p>Busiest day: <strong>{peak_day["weekday"]}</strong>
+            ({int(peak_day["count"])} records)</p>
+            {self._render_table(weekday.to_dict('records'), ['weekday', 'count'])}'''
+
+        # Top talkers tables
+        top_html = ''
+        for role, label in [('caller', 'Callers'), ('callee', 'Destinations')]:
+            if role in top:
+                top_html += f'''
+                <h4>Top {label}</h4>
+                {self._render_table(top[role].to_dict('records'))}'''
+
+        # IPDR-specific
+        ipdr_html = ''
+        if isinstance(self.analyzer, IPDRAnalyzer):
+            proto = self.analyzer.protocol_distribution()
+            if proto:
+                proto_rows = ''.join(
+                    f'<tr><td>{k}</td><td>{v}</td></tr>'
+                    for k, v in list(proto.items())[:15]
+                )
+                ipdr_html += f'''
+                <h4>Protocol Distribution</h4>
+                <table class="table table-sm table-striped">
+                    <thead><tr><th>Protocol</th><th>Count</th></tr></thead>
+                    <tbody>{proto_rows}</tbody>
+                </table>'''
+
+            bw = self.analyzer.bandwidth_analysis()
+            if bw:
+                ipdr_html += f'''
+                <h4>Bandwidth Summary</h4>
+                <p>Total Data Volume: <strong>{bw.get("total_bytes_human", "N/A")}</strong></p>'''
+
+        # Images
+        images_html = ''
+        if viz_files:
+            for f in viz_files:
+                if f.endswith('.png'):
+                    rel_path = os.path.relpath(f, str(self.output_dir))
+                    images_html += f'''
+                    <div class="col-md-6 mb-4">
+                        <div class="card">
+                            <img src="{rel_path}" class="card-img-top" alt="Chart">
+                        </div>
+                    </div>'''
+            if images_html:
+                images_html = f'<div class="row">{images_html}</div>'
+
+        html = f'''<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>CDR/IPDR Analysis Report</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
+    <style>
+        body {{ background: #f8f9fa; font-family: 'Segoe UI', sans-serif; }}
+        .report-header {{ background: linear-gradient(135deg, #1a237e, #283593);
+            color: white; padding: 40px 0; margin-bottom: 30px; }}
+        .stat-card {{ border: none; border-radius: 12px;
+            box-shadow: 0 2px 8px rgba(0,0,0,0.1); transition: transform 0.2s; }}
+        .stat-card:hover {{ transform: translateY(-3px); }}
+        .stat-card h3 {{ color: #1a237e; font-weight: bold; }}
+        .section {{ background: white; border-radius: 12px; padding: 24px;
+            margin-bottom: 24px; box-shadow: 0 2px 8px rgba(0,0,0,0.08); }}
+        h2 {{ color: #1a237e; border-bottom: 3px solid #1a237e;
+            padding-bottom: 8px; margin-bottom: 20px; }}
+        h4 {{ color: #283593; margin-top: 20px; }}
+        .table th {{ font-size: 0.85rem; }}
+        .table td {{ font-size: 0.85rem; }}
+    </style>
+</head>
+<body>
+    <div class="report-header text-center">
+        <h1 class="display-5 fw-bold">
+            {stats["record_type"]} Analysis Report
+        </h1>
+        <p class="lead">Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</p>
+        <p>Total Records: <strong>{stats["total_records"]:,}</strong> |
+           Date Range: <strong>
+           {stats["date_range"].get("start", "N/A")[:10]} → {stats["date_range"].get("end", "N/A")[:10]}
+           </strong></p>
+    </div>
+
+    <div class="container">
+        <div class="section">
+            <h2>Duration Statistics</h2>
+            {duration_html}
+        </div>
+
+        <div class="section">
+            <h2>Activity Patterns</h2>
+            <div class="row">
+                <div class="col-lg-6">{hourly_html}</div>
+                <div class="col-lg-6">{weekday_html}</div>
+            </div>
+        </div>
+
+        <div class="section">
+            <h2>Top Entities</h2>
+            {top_html}
+        </div>
+
+        <div class="section">
+            <h2>Protocol & Bandwidth</h2>
+            {ipdr_html}
+        </div>
+
+        {f'<div class="section"><h2>Visualizations</h2>{images_html}</div>' if images_html else ''}
+
+        <div class="section">
+            <h2>Data Quality</h2>
+            <p>Total columns: <strong>{stats["total_columns"]}</strong></p>
+            <p>Null values per column: {json.dumps(
+                {k: int(v) for k, v in stats.get("null_counts", {}).items() if v > 0},
+                indent=2
+            )}</p>
+        </div>
+
+        <footer class="text-center text-muted py-4">
+            <small>Generated by CDR/IPDR Examination & Analysis Tool</small>
+        </footer>
+    </div>
+</body>
+</html>'''
+
+        path = self.output_dir / 'analysis_report.html'
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write(html)
+        log.info(f"HTML report generated: {path}")
+        return str(path)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# 6. CLI INTERFACE
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def run_cli(args: argparse.Namespace):
+    """Run the analysis tool in CLI mode."""
+
+    print(f"""
+╔══════════════════════════════════════════════════════════════╗
+║      CDR / IPDR Examination & Analysis Tool v1.0            ║
+║      ──────────────────────────────────────────             ║
+║      For authorized security assessments only               ║
+╚══════════════════════════════════════════════════════════════╝
+    """)
+
+    # Load data
+    df = load_data(args.input)
+    record_type = detect_record_type(df)
+    print(f"  Detected format: {record_type.upper()}")
+    print(f"  Records: {len(df):,}")
+    print(f"  Columns: {list(df.columns)}")
+    print()
+
+    # Create analyzer
+    if record_type == 'ipdr':
+        analyzer = IPDRAnalyzer(df)
+    else:
+        analyzer = CDRAnalyzer(df)
+
+    # Run specified analysis modules
+    output_dir = Path(args.output)
+
+    if args.summary:
+        print("─── Summary Statistics ───")
+        stats = analyzer.summary()
+        print(f"  Total Records: {stats['total_records']:,}")
+        if 'duration' in stats:
+            d = stats['duration']
+            print(f"  Duration: min={d['min']:.1f}s, max={d['max']:.1f}s, "
+                  f"mean={d['mean']:.1f}s, median={d['median']:.1f}s")
+        if stats['date_range']:
+            dr = stats['date_range']
+            print(f"  Date Range: {dr.get('start', 'N/A')} → {dr.get('end', 'N/A')} "
+                  f"(span: {dr.get('span_days', 0):.1f} days)")
+        print()
+
+    if args.top_talkers:
+        print("─── Top Talkers / Destinations ───")
+        top = analyzer.top_talkers(args.top_n)
+        for role, df_top in top.items():
+            print(f"\n  Top {role}s:")
+            print(f"  {'':>4} {'ID':<20} {'Count':>8} {'%':>8}")
+            print(f"  {'':>4} {'─'*20} {'─'*8} {'─'*8}")
+            for i, (_, row) in enumerate(df_top.iterrows()):
+                print(f"  {i+1:>3}. {str(row[role])[:20]:<20} {int(row['count']):>8} "
+                      f"{row['percentage']:>7.1f}%")
+        print()
+
+    if args.hourly:
+        print("─── Hourly Activity ───")
+        hourly = analyzer.hourly_activity()
+        if not hourly.empty:
+            max_hour = hourly.loc[hourly['count'].idxmax()]
+            print(f"  Peak hour: {int(max_hour['hour']):02d}:00 "
+                  f"({int(max_hour['count'])} records)")
+            for _, row in hourly.iterrows():
+                bar = '█' *
